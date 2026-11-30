@@ -1,0 +1,9 @@
+*
+!package.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!src/
+!src/**
+!docker/
+!docker/nginx.conf
