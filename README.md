@@ -2,6 +2,8 @@
 
 Dự án mẫu gọn nhẹ minh họa kiến trúc **Multi-Tenant SaaS + Modular Feature Marketplace** bằng **FastAPI + PostgreSQL 18 (Row-Level Security) + Vue 3 + Docker Compose**.
 
+> 📄 **Báo cáo kiến trúc chi tiết:** Xem [docs/multi-tenant-architecture-report.md](docs/multi-tenant-architecture-report.md) (so sánh 3 mô hình Silo / Bridge / Pool + RLS, sơ đồ kiến trúc & luồng request, lược đồ 7 bảng, phân quyền 3 tầng, kết quả kiểm chứng và lộ trình mở rộng Production).
+
 ## 1. Kiến trúc cốt lõi
 
 - **Cô lập dữ liệu bằng PostgreSQL RLS (`Pool Model` + `NOBYPASSRLS`):**
