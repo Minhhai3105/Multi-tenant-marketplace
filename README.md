@@ -1,53 +1,126 @@
-# Multi-Tenant Feature Marketplace (Demo SaaS)
+# Multi-Tenant Feature Marketplace (SaaS Demo)
 
-Dự án mẫu gọn nhẹ minh họa kiến trúc **Multi-Tenant SaaS + Modular Feature Marketplace** bằng **FastAPI + PostgreSQL 18 (Row-Level Security) + Vue 3 + Docker Compose**.
+A lightweight reference implementation demonstrating **Multi-Tenant SaaS** architecture with a **Modular Feature Marketplace**, built with **FastAPI**, **PostgreSQL 18 (Row-Level Security)**, **Vue 3**, and **Docker Compose**.
 
-> 📄 **Báo cáo kiến trúc chi tiết:** Xem [docs/multi-tenant-architecture-report.md](docs/multi-tenant-architecture-report.md) (so sánh 3 mô hình Silo / Bridge / Pool + RLS, sơ đồ kiến trúc & luồng request, lược đồ 7 bảng, phân quyền 3 tầng, kết quả kiểm chứng và lộ trình mở rộng Production).
+> 📄 **Detailed Architecture Report (Vietnamese):** See [docs/multi-tenant-architecture-report.md](docs/multi-tenant-architecture-report.md) for a comparison of the Silo / Bridge / Pool + RLS isolation models, architecture & request-flow diagrams, 7-table schema, 3-layer entitlement gating, test verification results, and production scaling roadmap.
 
-## 1. Kiến trúc cốt lõi
+---
 
-- **Cô lập dữ liệu bằng PostgreSQL RLS (`Pool Model` + `NOBYPASSRLS`):**
-  - Ứng dụng kết nối PostgreSQL qua role không phải superuser (`marketplace_app` với `NOBYPASSRLS` trong `backend/docker/init-db.sql`).
-  - Bảng dữ liệu nghiệp vụ `workspace_items` bật `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` theo biến phiên `app.current_tenant_id`.
-  - Đầu mỗi request của Tenant, dependency `get_tenant_context` gọi `SELECT set_config('app.current_tenant_id', :tid, true)`. Kể cả khi câu query chạy `SELECT * FROM workspace_items` **không có `WHERE tenant_id`**, PostgreSQL vẫn chỉ trả về dữ liệu của đúng công ty đó (và fail-closed trả 0 dòng nếu chưa set context).
-- **3 gói thuê bao + Kho 100 tính năng (Marketplace) + Công tắc Bật/Tắt:**
-  - `Free` (10 tính năng), `Medium` (20 tính năng), `Pro` (40 tính năng), tổng cộng **100 tính năng** thuộc 10 danh mục.
-  - Công thức tính quyền truy cập trong `backend/app/entitlements.py`:
-    ```text
-    effective_active = global_enabled AND (in_plan OR is_addon_purchased) AND is_enabled
-    ```
-  - Bảo vệ ở **cả 2 tầng**: UI tự ẩn/hiện module và Backend cưỡng chế bằng `Depends(require_feature("..."))` trả **`403 Forbidden`** (`FEATURE_NOT_ENTITLED`, `FEATURE_DISABLED`, `FEATURE_GLOBALLY_DISABLED`).
-- **2 giao diện tách biệt:**
-  - **Platform Super-Admin Dashboard (Control Plane):** Xem tổng quan doanh thu/tenant, tạo/khóa Tenant, đổi gói, quản lý ma trận 100 tính năng cho từng công ty, và **Global Kill-Switch** tắt khẩn cấp 1 tính năng trên toàn hệ thống.
-  - **Tenant Portal (Data Plane):** Chọn gói, mua/gỡ tính năng lẻ trên Marketplace, bật/tắt tính năng, dùng 4 module chạy thật (`tasks.core`, `crm.contacts`, `analytics.dashboard`, `reports.export_csv`), kèm nút kiểm chứng trực tiếp **PostgreSQL RLS** và **Backend 403 Gate**.
+## 1. Core Architecture
 
-## 2. Chạy nhanh bằng Docker Compose (1 lệnh)
+```mermaid
+flowchart LR
+  subgraph Client["Frontend (Vue 3 + TypeScript)"]
+    AdminUI["Platform Super-Admin UI\n(Control Plane)"]
+    TenantUI["Tenant Portal &\nFeature Marketplace UI"]
+  end
+
+  subgraph Backend["Backend (FastAPI)"]
+    Guard["Security Guard\n1. Verify JWT\n2. set_tenant_context()\n3. require_feature()"]
+    AdminAPI["Admin API\n/api/admin/*"]
+    MarketAPI["Marketplace API\n/api/marketplace/*"]
+    WorkAPI["Workspace API\n/api/workspace/*"]
+  end
+
+  subgraph DB["PostgreSQL 18 (role: marketplace_app · NOBYPASSRLS)"]
+    SharedTables["Platform & Config Tables\nplans, features, plan_features,\ntenants, users, tenant_features"]
+    RLSTable["Tenant Data Table (FORCE RLS)\nworkspace_items"]
+  end
+
+  AdminUI -->|"Bearer JWT"| Guard
+  TenantUI -->|"Bearer JWT"| Guard
+  Guard -->|"is_platform_admin"| AdminAPI
+  Guard -->|"Tenant Admin"| MarketAPI
+  Guard -->|"SET LOCAL + 3-Layer Gate"| WorkAPI
+  AdminAPI --> SharedTables
+  MarketAPI --> SharedTables
+  WorkAPI -->|"SQL without WHERE tenant_id"| RLSTable
+```
+
+### Hard Tenant Isolation via PostgreSQL RLS (`Pool Model` + `NOBYPASSRLS`)
+- The backend connects to PostgreSQL using a non-superuser role (`marketplace_app` with `NOBYPASSRLS`, configured in `backend/docker/init-db.sql`).
+- The tenant business table `workspace_items` enforces both `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` scoped to the session variable `app.current_tenant_id`.
+- At the start of every authenticated tenant request, the `get_tenant_context` dependency executes `SELECT set_config('app.current_tenant_id', :tid, true)` (`SET LOCAL`, transaction-scoped and connection-pool safe).
+- Even when application queries run `SELECT * FROM workspace_items` **without a `WHERE tenant_id` clause**, PostgreSQL returns only rows belonging to the active tenant — and fails closed (0 rows) whenever no tenant context is set.
+
+### 3 Subscription Plans + 100-Feature Marketplace + Per-Tenant Toggles
+- **Plans:** `Free` (10 features), `Medium` (20 features), and `Pro` (40 features) drawn from a catalog of **100 features** across 10 categories.
+- **3-Layer Entitlement Formula** (`backend/app/entitlements.py`):
+  ```text
+  effective_active = global_enabled AND (in_plan OR is_addon_purchased) AND is_enabled
+  ```
+- **Defense-in-Depth Enforcement:** The Vue 3 UI dynamically shows/hides modules based on resolved entitlements, while FastAPI strictly enforces every endpoint with `Depends(require_feature("<feature_code>"))`, returning **`403 Forbidden`** with explicit error codes (`FEATURE_GLOBALLY_DISABLED`, `FEATURE_NOT_ENTITLED`, `FEATURE_DISABLED`).
+
+### Two Separate Interfaces
+- **Platform Super-Admin Dashboard (Control Plane):** View platform MRR and tenant summaries, create/suspend tenants, change subscription plans, manage the 100-feature matrix per tenant, and trigger the **Global Kill-Switch** to disable any feature across all tenants immediately.
+- **Tenant Portal (Data Plane):** Switch plans, purchase or remove individual Marketplace add-ons, toggle owned features on/off without losing entitlement, use 4 live modules (`tasks.core`, `crm.contacts`, `analytics.dashboard`, `reports.export_csv`), and run built-in **PostgreSQL RLS** and **Backend 403 Gate** verification buttons.
+
+---
+
+## 2. Quick Start with Docker Compose
 
 ```sh
 docker compose up --build -d --wait
 ```
 
-Sau khi 3 container (`db`, `api`, `web`) đều `Healthy`:
+Once all three containers (`db`, `api`, `web`) report `Healthy`:
 - **Frontend UI:** <http://localhost:5174>
 - **Backend Swagger UI:** <http://localhost:8010/docs>
 
-### Tài khoản mẫu (mật khẩu chung: `demo1234`)
+### Demo Accounts (Shared Password: `demo1234`)
 
-| Tài khoản | Vai trò | Cấu hình mặc định |
+| Account | Role / Organization | Default Entitlements |
 | :--- | :--- | :--- |
-| `admin@platform.local` | Platform Super-Admin | Quản lý toàn bộ Tenant & 100 tính năng (Global Kill-Switch) |
-| `admin@fpt.local` | FPT Corporation | Gói `Pro` (40) + 10 Add-on = **50 tính năng** |
-| `admin@vnpt.local` | VNPT Group | Gói `Medium` = **20 tính năng** |
-| `admin@viettel.local` | Viettel Telecom | Gói `Free` = **10 tính năng** |
-| `admin@mobifone.local` | MobiFone | Gói `Medium` (20) + 5 Add-on = **25 tính năng** |
+| `admin@platform.local` | Platform Super-Admin | Full platform control & 100-feature Global Kill-Switch |
+| `admin@fpt.local` | FPT Corporation | `Pro` plan (40) + 10 Add-ons = **50 features** |
+| `admin@vnpt.local` | VNPT Group | `Medium` plan = **20 features** |
+| `admin@viettel.local` | Viettel Telecom | `Free` plan = **10 features** |
+| `admin@mobifone.local` | MobiFone | `Medium` plan (20) + 5 Add-ons = **25 features** |
 
-## 3. Chạy bộ test tự động (chứng minh RLS & Feature Gate)
+---
+
+## 3. Running Automated Tests (RLS & Feature Gate Proof)
+
+Run the PostgreSQL 18 integration test suite inside the running `api` container:
 
 ```sh
 docker compose exec -T api python -m unittest discover -s tests -v
 ```
 
-## 4. Kịch bản demo 2 phút
-1. Đăng nhập **FPT** → vào **Workspace** → bấm **Chạy kiểm chứng RLS** (chỉ thấy dữ liệu của FPT) → chuyển nhanh sang **VNPT** ở góc trên phải → bấm lại **Chạy kiểm chứng RLS** (chỉ thấy dữ liệu của VNPT).
-2. Ở **VNPT**, bấm **Thử gọi API trực tiếp** trên `reports.export_csv` → nhận **`403 FEATURE_NOT_ENTITLED`**. Sang tab **Chợ 100 tính năng**, bấm **+ Mua lẻ** `reports.export_csv` → quay lại Workspace xuất CSV thành công!
-3. Chuyển sang **Platform Super-Admin** → tab **Kho 100 tính năng & Kill-Switch** → gạt tắt `crm.contacts` → chuyển lại sang **FPT** và thấy `crm.contacts` lập tức bị khóa (`403 FEATURE_GLOBALLY_DISABLED`).
+Covered scenarios (`backend/tests/test_multitenant.py`):
+1. Seed integrity: 3 plans, 100 features, and 4 demo tenants (`50 / 20 / 10 / 25` entitled features).
+2. Fail-closed PostgreSQL RLS isolation without `WHERE tenant_id`, plus cross-tenant `INSERT` rejection via `WITH CHECK`.
+3. Plan + Marketplace add-on entitlement gating (`403 FEATURE_NOT_ENTITLED` → `200 OK` after purchase).
+4. Per-tenant feature toggle (`403 FEATURE_DISABLED` while preserving `is_entitled = True`).
+5. Platform-wide Global Kill-Switch (`403 FEATURE_GLOBALLY_DISABLED` across all tenants immediately).
+
+---
+
+## 4. 2-Minute Demo Walkthrough
+
+1. **Verify PostgreSQL RLS Isolation:** Sign in as **FPT** → open **Workspace** → click **Run RLS Proof** (returns only FPT rows) → switch to **VNPT** from the top-right switcher → click **Run RLS Proof** again (returns only VNPT rows).
+2. **Verify Marketplace Add-on & Backend 403 Gate:** As **VNPT**, trigger a direct API call to `reports.export_csv` → receives **`403 FEATURE_NOT_ENTITLED`**. Open the **100-Feature Marketplace** tab, purchase `reports.export_csv` as an add-on → return to Workspace and export CSV successfully (`200 OK`).
+3. **Verify Platform Global Kill-Switch:** Switch to **Platform Super-Admin** → open **100-Feature Catalog & Kill-Switch** → disable `crm.contacts` globally → switch back to **FPT** and observe `crm.contacts` immediately blocked with **`403 FEATURE_GLOBALLY_DISABLED`**.
+
+---
+
+## 5. Project Structure
+
+```text
+Multi-tenant-marketplace/
+├── backend/
+│   ├── app/
+│   │   ├── main.py                # FastAPI entrypoint, CORS & startup lifespan
+│   │   ├── db.py                  # SQLAlchemy engine, SET LOCAL RLS context & policies
+│   │   ├── models.py              # 7-table relational schema
+│   │   ├── auth.py                # JWT auth, get_tenant_context & require_feature
+│   │   ├── entitlements.py        # 3-layer feature entitlement resolver & gate
+│   │   ├── seed.py                # Demo seed (3 plans, 100 features, 4 tenants)
+│   │   └── routes/                # auth, admin, marketplace, workspace routers
+│   ├── docker/init-db.sql         # Creates non-superuser marketplace_app (NOBYPASSRLS)
+│   └── tests/test_multitenant.py  # Automated PostgreSQL 18 RLS & Feature Gate tests
+├── frontend/                      # Vue 3 + TypeScript + Vite SPA (Nginx runtime)
+├── docs/
+│   └── multi-tenant-architecture-report.md
+└── compose.yaml                   # PostgreSQL 18 + FastAPI + Vue/Nginx stack
+```
