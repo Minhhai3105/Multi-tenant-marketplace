@@ -36,8 +36,13 @@ def clear_tenant_context(db: Session) -> None:
 
 
 def apply_rls_policies() -> None:
-    """Enable and force fail-closed PostgreSQL Row-Level Security on tenant data tables."""
+    """Ensure schema compatibility and enforce fail-closed PostgreSQL RLS on tenant data tables."""
     with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allowed_origins TEXT NOT NULL DEFAULT ''"
+            )
+        )
         conn.execute(text("ALTER TABLE workspace_items ENABLE ROW LEVEL SECURITY"))
         conn.execute(text("ALTER TABLE workspace_items FORCE ROW LEVEL SECURITY"))
         conn.execute(

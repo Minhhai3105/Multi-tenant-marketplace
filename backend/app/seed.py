@@ -187,9 +187,26 @@ LIVE_MODULE_CODES = {
 }
 
 
+DEMO_TENANT_ORIGINS = {
+    "fpt": "https://fpt.marketplace.local",
+    "vnpt": "https://vnpt.marketplace.local",
+    "viettel": "https://viettel.marketplace.local",
+    "mobifone": "https://mobifone.marketplace.local",
+}
+
+
 def seed_database(db: Session) -> None:
     """Populate initial demo plans, 100 features, 4 tenants, demo users, and RLS workspace items."""
     if db.scalar(select(Plan.id).limit(1)) is not None:
+        # Backfill demo per-tenant origins on already-seeded dev volumes.
+        updated = False
+        for slug, default_origin in DEMO_TENANT_ORIGINS.items():
+            tenant = db.scalar(select(Tenant).where(Tenant.slug == slug))
+            if tenant is not None and not tenant.allowed_origins.strip():
+                tenant.allowed_origins = default_origin
+                updated = True
+        if updated:
+            db.commit()
         return
 
     # 1) Create 3 plans: Free, Medium, Pro
@@ -301,10 +318,30 @@ def seed_database(db: Session) -> None:
     #    - VNPT     : Medium (20)           = 20 features!
     #    - Viettel  : Free (10)             = 10 features!
     #    - Mobifone : Medium (20) + 5 add-ons (including reports.export_csv) = 25 features!
-    fpt = Tenant(slug="fpt", name="FPT Corporation", plan_id=plan_pro.id)
-    vnpt = Tenant(slug="vnpt", name="VNPT Group", plan_id=plan_medium.id)
-    viettel = Tenant(slug="viettel", name="Viettel Telecom", plan_id=plan_free.id)
-    mobifone = Tenant(slug="mobifone", name="MobiFone", plan_id=plan_medium.id)
+    fpt = Tenant(
+        slug="fpt",
+        name="FPT Corporation",
+        plan_id=plan_pro.id,
+        allowed_origins="https://fpt.marketplace.local",
+    )
+    vnpt = Tenant(
+        slug="vnpt",
+        name="VNPT Group",
+        plan_id=plan_medium.id,
+        allowed_origins="https://vnpt.marketplace.local",
+    )
+    viettel = Tenant(
+        slug="viettel",
+        name="Viettel Telecom",
+        plan_id=plan_free.id,
+        allowed_origins="https://viettel.marketplace.local",
+    )
+    mobifone = Tenant(
+        slug="mobifone",
+        name="MobiFone",
+        plan_id=plan_medium.id,
+        allowed_origins="https://mobifone.marketplace.local",
+    )
     db.add_all([fpt, vnpt, viettel, mobifone])
     db.flush()
 

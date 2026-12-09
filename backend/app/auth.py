@@ -4,7 +4,7 @@ from typing import Callable
 from uuid import UUID
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db, set_tenant_context
 from app.entitlements import check_feature_access
 from app.models import Tenant, User
+from app.security import enforce_tenant_origin
 
 JWT_SECRET = environ.get("JWT_SECRET", "dev-multi-tenant-marketplace-secret-key-32-chars")
 JWT_ALGORITHM = "HS256"
@@ -82,10 +83,11 @@ def require_platform_admin(user: User = Depends(get_current_user)) -> User:
 
 
 def get_tenant_context(
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> tuple[User, Tenant]:
-    """Resolve authenticated tenant and activate PostgreSQL Row-Level Security."""
+    """Resolve authenticated tenant, enforce per-tenant Origin binding, and activate PostgreSQL RLS."""
     if user.tenant_id is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -97,6 +99,8 @@ def get_tenant_context(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tenant account is suspended or not found",
         )
+    # Per-tenant Origin check: prevent cross-tenant browser origin spoofing.
+    enforce_tenant_origin(request, tenant)
     # Critical Multi-Tenant step: enforce PostgreSQL RLS for this transaction.
     set_tenant_context(db, tenant.id)
     return user, tenant

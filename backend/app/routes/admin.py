@@ -10,6 +10,7 @@ from app.auth import hash_password, require_platform_admin
 from app.db import get_db
 from app.entitlements import resolve_tenant_features
 from app.models import Feature, Plan, PlanFeature, Tenant, TenantFeature, User
+from app.security import invalidate_tenant_origin_cache, parse_origins
 
 router = APIRouter(
     prefix="/api/admin",
@@ -22,11 +23,13 @@ class CreateTenantRequest(BaseModel):
     slug: str
     name: str
     plan_code: str = "free"
+    allowed_origins: list[str] = []
 
 
 class UpdateTenantRequest(BaseModel):
     plan_code: str | None = None
     is_active: bool | None = None
+    allowed_origins: list[str] | None = None
 
 
 class AdminTenantFeatureUpdate(BaseModel):
@@ -70,6 +73,7 @@ def admin_overview(db: Session = Depends(get_db)) -> dict:
                 "slug": tenant.slug,
                 "name": tenant.name,
                 "is_active": tenant.is_active,
+                "allowed_origins": parse_origins(tenant.allowed_origins),
                 "plan_code": plan.code,
                 "plan_name": plan.name,
                 "entitled_count": entitled_count,
@@ -115,7 +119,18 @@ def create_tenant(body: CreateTenantRequest, db: Session = Depends(get_db)) -> d
     if plan is None:
         raise HTTPException(status_code=400, detail="Gói không hợp lệ (free, medium, pro)")
 
-    tenant = Tenant(slug=slug, name=body.name.strip(), plan_id=plan.id, is_active=True)
+    try:
+        validated_origins = parse_origins(body.allowed_origins)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tenant = Tenant(
+        slug=slug,
+        name=body.name.strip(),
+        plan_id=plan.id,
+        is_active=True,
+        allowed_origins=",".join(validated_origins),
+    )
     db.add(tenant)
     db.flush()
 
@@ -131,11 +146,13 @@ def create_tenant(body: CreateTenantRequest, db: Session = Depends(get_db)) -> d
         )
     )
     db.commit()
+    invalidate_tenant_origin_cache()
     return {
         "id": str(tenant.id),
         "slug": tenant.slug,
         "name": tenant.name,
         "plan_code": plan.code,
+        "allowed_origins": validated_origins,
         "admin_email": admin_email,
         "default_password": "demo1234",
     }
@@ -156,14 +173,22 @@ def update_tenant(
         tenant.plan_id = plan.id
     if body.is_active is not None:
         tenant.is_active = body.is_active
+    if body.allowed_origins is not None:
+        try:
+            validated_origins = parse_origins(body.allowed_origins)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        tenant.allowed_origins = ",".join(validated_origins)
 
     db.commit()
+    invalidate_tenant_origin_cache()
     plan = db.get(Plan, tenant.plan_id)
     return {
         "id": str(tenant.id),
         "slug": tenant.slug,
         "name": tenant.name,
         "is_active": tenant.is_active,
+        "allowed_origins": parse_origins(tenant.allowed_origins),
         "plan_code": plan.code if plan else None,
     }
 

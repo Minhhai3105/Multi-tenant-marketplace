@@ -50,6 +50,8 @@ class Tenant(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     plan_id: Mapped[int] = mapped_column(Integer, ForeignKey("plans.id"), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Comma-separated custom browser origins authorized for this tenant (e.g. https://fpt.marketplace.local)
+    allowed_origins: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at_utc: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
     )
